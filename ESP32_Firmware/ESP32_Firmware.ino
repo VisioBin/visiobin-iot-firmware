@@ -17,8 +17,8 @@
 //                    KONFIGURASI SERVO
 // =====================================================
 Servo myservo;
-// GPIO15: pin D15 di DOIT DevKit, pin A4 di FireBeetle.
-const int servoPin = 15;
+// GPIO13: pin tempat kabel sinyal servo terpasang di board.
+const int servoPin = 13;
 
 // Servo posisi (mulai datar di tengah 90):
 // KANAN: bergerak 45 derajat ke kanan, tahan 1 detik, lalu 45 derajat ke kiri.
