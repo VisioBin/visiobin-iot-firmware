@@ -20,18 +20,19 @@ Servo myservo;
 // GPIO13: pin tempat kabel sinyal servo terpasang di board.
 const int servoPin = 13;
 
-// Servo posisi (mulai datar di tengah 90):
-// KANAN: bergerak 45 derajat ke kanan, tahan 1 detik, lalu 45 derajat ke kiri.
-// KIRI : bergerak 45 derajat ke kiri,  tahan 1 detik, lalu 45 derajat ke kanan.
-// Servo 360 (continuous rotation):
-//   90  = berhenti
-//   >90 = putar kanan
-//   <90 = putar kiri
+// Servo MG996R adalah POSITIONAL (bukan continuous rotation):
+// write(sudut) bergerak ke sudut itu dan menahannya.
+//   90        = tengah (flap datar)
+//   135 (KANAN / organik)  = +45 derajat dari tengah
+//   45  (KIRI / anorganik) = -45 derajat dari tengah
+// Nilai 120/60 pada versi lama adalah kecepatan continuous — jangan
+// dipakai untuk MG996R, flap hanya akan bergeser 30 derajat.
 const int servoStop       = 90;
-const int servoKanan      = 120;
-const int servoKiri       = 60;
-int durasiPutarMs         = 700;   // lama putar satu arah (ms)
-int jedaTahanDetik        = 1;     // detik berhenti sebelum putar balik
+const int servoKanan      = 135;
+const int servoKiri       = 45;
+int durasiPutarMs         = 700;   // waktu tunggu servo mencapai posisi (ms)
+int jedaTahanDetik        = 1;     // detik flap ditahan di posisi sebelum kembali
+bool servoAttached        = false;
 
 // =====================================================
 //                    SENSOR GAS MQ-137
@@ -39,6 +40,9 @@ int jedaTahanDetik        = 1;     // detik berhenti sebelum putar balik
 // PERHATIAN: pin ADC ESP32 maks 3.3V. Jika modul MQ-137 diberi 5V,
 // pasang pembagi tegangan (mis. 10k/20k) di keluaran AO.
 const int pinMQ137 = 34;
+// MQ-137 butuh pemanasan; reading sebelum ini tidak valid dan tidak
+// dikirim sebagai tegangan (JSON null) agar tidak memicu alert palsu.
+const unsigned long mqWarmupMs = 60000;
 
 // =====================================================
 //                    PIN LOAD CELL / HX711
@@ -97,7 +101,8 @@ void printHeader() {
   Serial.println("Board      : ESP32");
   Serial.println("Baudrate   : 115200");
   Serial.print("Servo Pin  : GPIO ");
-  Serial.println(servoPin);
+  Serial.print(servoPin);
+  Serial.println(" (MG996R positional)");
   Serial.println("MQ-137 Pin : GPIO 34");
   Serial.println("LC1        : DOUT GPIO 25 | CLK GPIO 32 (ANORGANIK)");
   Serial.println("LC2        : DOUT GPIO 26 | CLK GPIO 33 (ORGANIK)");
@@ -117,12 +122,14 @@ void printCommandList() {
   Serial.println("KIRI / LEFT                     -> Test servo kiri");
   Serial.println("KANAN / RIGHT                   -> Test servo kanan");
   Serial.println("TENGAH / CENTER / RESET         -> Servo berhenti (90)");
-  Serial.println("PUTAR <ms>                      -> Lama putar satu arah");
-  Serial.println("JEDA <detik>                    -> Lama berhenti sebelum balik");
+  Serial.println("PUTAR <ms>                      -> Waktu tunggu servo mencapai posisi");
+  Serial.println("JEDA <detik>                    -> Lama flap ditahan sebelum kembali ke tengah");
   Serial.println("ANGLE <0-180>                   -> Tulis nilai servo langsung");
   Serial.println("TARE                            -> Tare semua load cell");
   Serial.println("TARE1                           -> Tare LC1 (ANORGANIK)");
   Serial.println("TARE2                           -> Tare LC2 (ORGANIK)");
+  Serial.println("CAL1 <faktor>                   -> Set faktor kalibrasi LC1 (sementara, sampai reboot)");
+  Serial.println("CAL2 <faktor>                   -> Set faktor kalibrasi LC2 (sementara, sampai reboot)");
   Serial.println("STATUS                          -> Status sistem");
   Serial.println("HELP                            -> Daftar perintah");
   Serial.println("------------------------------------------------------------");
@@ -141,7 +148,7 @@ void printSystemStatus() {
   Serial.print("| Servo Pin             : GPIO ");
   Serial.println(servoPin);
 
-  Serial.print("| Lama putar per arah   : ");
+  Serial.print("| Waktu tunggu servo    : ");
   Serial.print(durasiPutarMs);
   Serial.println(" ms");
 
@@ -192,45 +199,63 @@ void printSystemStatus() {
 // =====================================================
 //                    FUNGSI SERVO
 // =====================================================
-// arah = +1 untuk KANAN, -1 untuk KIRI.
-// Servo 360 hanya bisa berputar, jadi satu perintah berarti:
-//   putar ke arah perintah selama durasiPutarMs -> stop -> jeda -> putar balik -> stop.
+// MG996R positional: write(sudut) bergerak ke posisi lalu menahannya.
+// Satu perintah sort: ke posisi tujuan -> tahan jedaTahanDetik (sampah
+// jatuh) -> kembali ke tengah 90 -> detach (hemat daya, tidak berdengung).
+bool servoKePosisi(int sudut) {
+  if (!servoAttached) {
+    int ch = myservo.attach(servoPin, 1000, 2000);
+    if (ch < 0) {
+      Serial.println("[ERROR] Gagal attach servo! Cek pin/wiring/PSU.");
+      return false;
+    }
+    servoAttached = true;
+  }
+  sudut = constrain(sudut, 0, 180);
+  myservo.write(sudut);
+  return true;
+}
+
+void servoLepas() {
+  if (servoAttached) {
+    myservo.detach();
+    servoAttached = false;
+  }
+}
+
+// arah = +1 untuk KANAN (135), -1 untuk KIRI (45).
 void gerakServo(int arah, const char* label, const char* arahTeks, const char* direction) {
-  int kecepatanAwal  = (arah > 0) ? servoKanan : servoKiri;
-  int kecepatanBalik = (arah > 0) ? servoKiri  : servoKanan;
-  const char* balikTeks = (arah > 0) ? "KIRI" : "KANAN";
+  int posisiTujuan = (arah > 0) ? servoKanan : servoKiri;
 
   Serial.print("[SERVO] ");
   Serial.print(label);
-  Serial.print(" - putar ");
+  Serial.print(" - posisi ");
   Serial.print(arahTeks);
-  Serial.print(" ");
+  Serial.print(" (");
+  Serial.print(posisiTujuan);
+  Serial.print(" derajat, tunggu ");
   Serial.print(durasiPutarMs);
-  Serial.println(" ms");
+  Serial.println(" ms)");
 
-  // 1) Putar ke arah perintah
-  myservo.write(kecepatanAwal);
+  // 1) Bergerak ke posisi tujuan dan menahannya
+  if (!servoKePosisi(posisiTujuan)) {
+    return;
+  }
   delay(durasiPutarMs);
 
-  // 2) Stop dan tahan
-  myservo.write(servoStop);
-  Serial.print("[SERVO] stop, tahan ");
+  // 2) Tahan agar sampah jatuh ke kompartemen yang benar
+  Serial.print("[SERVO] tahan ");
   Serial.print(jedaTahanDetik);
   Serial.println(" detik");
   delay((unsigned long)jedaTahanDetik * 1000UL);
 
-  // 3) Putar balik ke arah sebaliknya
-  Serial.print("[SERVO] putar balik ke ");
-  Serial.print(balikTeks);
-  Serial.print(" ");
-  Serial.print(durasiPutarMs);
-  Serial.println(" ms");
-  myservo.write(kecepatanBalik);
+  // 3) Kembali ke tengah lalu lepas (detach)
+  if (!servoKePosisi(servoStop)) {
+    return;
+  }
   delay(durasiPutarMs);
-
-  // 4) Stop
-  myservo.write(servoStop);
-  Serial.println("[OK] Servo berhenti");
+  servoLepas();
+  Serial.println("[OK] Servo kembali ke tengah (90) dan dilepas");
 
   // JSON untuk Raspberry Pi
   Serial.print("{\"type\":\"servo_done\",\"direction\":\"");
@@ -244,7 +269,10 @@ void gerakKiri()      { gerakServo(-1, "TEST", "KIRI", "left"); }
 void gerakKanan()     { gerakServo(+1, "TEST", "KANAN", "right"); }
 
 void servoBerhenti() {
-  myservo.write(servoStop);
+  if (servoKePosisi(servoStop)) {
+    delay(400);
+    servoLepas();
+  }
   Serial.println("[OK] Servo berhenti (90)");
 }
 
@@ -339,6 +367,8 @@ void initLoadCell(HX711& scale, bool& ok, int dout, int clk, float calibration,
     Serial.print("[INFO] ");
     Serial.print(nama);
     Serial.println(" terdeteksi, melakukan tare...");
+    Serial.println("[PERINGATAN] Platform harus KOSONG saat tare otomatis ini,");
+    Serial.println("[PERINGATAN] atau beban terbaca 0 sampai TARE manual berikutnya.");
     scale.tare(30);
     ok = true;
     Serial.print("[OK] ");
@@ -360,6 +390,45 @@ void initLoadCell(HX711& scale, bool& ok, int dout, int clk, float calibration,
 // =====================================================
 //                    PROSES PERINTAH
 // =====================================================
+// Parsing argumen ketat: String.toInt()/toFloat() diam-diam menghasilkan 0
+// untuk input rusak ("PUTAR abc" -> 0 -> clamp), yang dulu bisa mengubah
+// gerak servo tanpa disadari. Di sini input harus benar-benar numerik.
+bool parseArgInt(const String& perintah, long& nilai) {
+  int sp = perintah.indexOf(' ');
+  if (sp < 0) return false;
+  String arg = perintah.substring(sp + 1);
+  arg.trim();
+  if (arg.length() == 0) return false;
+  for (unsigned int i = 0; i < arg.length(); i++) {
+    char c = arg[i];
+    if (c < '0' || c > '9') return false;
+  }
+  nilai = (long)arg.toInt();
+  return true;
+}
+
+bool parseArgFloat(const String& perintah, float& nilai) {
+  int sp = perintah.indexOf(' ');
+  if (sp < 0) return false;
+  String arg = perintah.substring(sp + 1);
+  arg.trim();
+  if (arg.length() == 0) return false;
+  bool adaDigit = false;
+  for (unsigned int i = 0; i < arg.length(); i++) {
+    char c = arg[i];
+    if (c >= '0' && c <= '9') {
+      adaDigit = true;
+    } else if (c == '.' || (c == '-' && i == 0)) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  if (!adaDigit) return false;
+  nilai = arg.toFloat();
+  return true;
+}
+
 void prosesPerintah(String perintah) {
   perintah.trim();
   if (perintah.length() == 0) {
@@ -384,34 +453,63 @@ void prosesPerintah(String perintah) {
     gerakKanan();
 
   } else if (perintah.startsWith("PUTAR ")) {
-    int sp = perintah.indexOf(' ');
-    int n = perintah.substring(sp + 1).toInt();
-    if (n < 50) n = 50;
-    if (n > 3000) n = 3000;
-    durasiPutarMs = n;
-    Serial.print("[OK] Lama putar sekarang ");
-    Serial.print(durasiPutarMs);
-    Serial.println(" ms");
+    long v;
+    if (!parseArgInt(perintah, v)) {
+      Serial.println("[ERROR] PUTAR butuh angka ms yang valid, contoh: PUTAR 700");
+    } else {
+      durasiPutarMs = (int)constrain(v, 50, 3000);
+      Serial.print("[OK] Waktu tunggu servo sekarang ");
+      Serial.print(durasiPutarMs);
+      Serial.println(" ms");
+    }
 
   } else if (perintah.startsWith("JEDA ")) {
-    int sp = perintah.indexOf(' ');
-    int n = perintah.substring(sp + 1).toInt();
-    if (n < 0) n = 0;
-    if (n > 30) n = 30;
-    jedaTahanDetik = n;
-    Serial.print("[OK] Jeda tahan sekarang ");
-    Serial.print(jedaTahanDetik);
-    Serial.println(" detik");
+    long v;
+    if (!parseArgInt(perintah, v)) {
+      Serial.println("[ERROR] JEDA butuh angka detik yang valid, contoh: JEDA 1");
+    } else {
+      jedaTahanDetik = (int)constrain(v, 0, 30);
+      Serial.print("[OK] Jeda tahan sekarang ");
+      Serial.print(jedaTahanDetik);
+      Serial.println(" detik");
+    }
 
   } else if (perintah.startsWith("ANGLE ")) {
-    int sp = perintah.indexOf(' ');
-    int n = perintah.substring(sp + 1).toInt();
-    if (n < 0) n = 0;
-    if (n > 180) n = 180;
-    myservo.write(n);
-    Serial.print("[OK] Servo ditulis ");
-    Serial.print(n);
-    Serial.println(" (90 stop, >90 kanan, <90 kiri)");
+    long v;
+    if (!parseArgInt(perintah, v)) {
+      Serial.println("[ERROR] ANGLE butuh angka 0-180 yang valid, contoh: ANGLE 135");
+    } else {
+      int n = (int)constrain(v, 0, 180);
+      if (servoKePosisi(n)) {
+        Serial.print("[OK] Servo ke posisi ");
+        Serial.print(n);
+        Serial.println(" derajat (90 tengah, >90 sisi kanan, <90 sisi kiri; posisi ditahan sampai TENGAH)");
+      }
+    }
+
+  } else if (perintah.startsWith("CAL1 ")) {
+    float f;
+    if (!parseArgFloat(perintah, f) || fabs(f) < 100.0 || fabs(f) > 1000000.0) {
+      Serial.println("[ERROR] CAL1 butuh faktor valid, contoh: CAL1 -4040.5");
+    } else {
+      calibration_factor_1 = f;
+      scale1.set_scale(f);
+      Serial.print("[OK] Faktor LC1 sekarang ");
+      Serial.println(f, 2);
+      Serial.println("[INFO] Perubahan hanya sampai reboot; permanenkan dengan mengedit calibration_factor_1 di kode.");
+    }
+
+  } else if (perintah.startsWith("CAL2 ")) {
+    float f;
+    if (!parseArgFloat(perintah, f) || fabs(f) < 100.0 || fabs(f) > 1000000.0) {
+      Serial.println("[ERROR] CAL2 butuh faktor valid, contoh: CAL2 -4040.5");
+    } else {
+      calibration_factor_2 = f;
+      scale2.set_scale(f);
+      Serial.print("[OK] Faktor LC2 sekarang ");
+      Serial.println(f, 2);
+      Serial.println("[INFO] Perubahan hanya sampai reboot; permanenkan dengan mengedit calibration_factor_2 di kode.");
+    }
 
   } else if (perintah == "TENGAH" || perintah == "CENTER" || perintah == "RESET" || perintah == "STOP") {
     servoBerhenti();
@@ -469,9 +567,15 @@ void bacaSerial() {
 void bacaSensor() {
   readCounter++;
 
-  // MQ-137
-  int nilaiMQ = analogRead(pinMQ137);
+  // MQ-137: rata-rata 5 sampel agar spike sesaat (EMI servo) tidak
+  // terbaca sebagai lonjakan gas.
+  long totalMQ = 0;
+  for (int i = 0; i < 5; i++) {
+    totalMQ += analogRead(pinMQ137);
+  }
+  int nilaiMQ = (int)(totalMQ / 5);
   float teganganMQ = nilaiMQ * (3.3 / 4095.0);
+  bool mqSiap = millis() >= mqWarmupMs;
 
   // Load cell. Baca serial di antaranya supaya perintah servo
   // tidak menunggu terlalu lama.
@@ -495,7 +599,7 @@ void bacaSensor() {
 
   Serial.print("| MQ-137 Voltage         : ");
   Serial.print(teganganMQ, 3);
-  Serial.println(" V");
+  Serial.println(mqSiap ? " V" : " V (warmup, belum valid)");
 
   Serial.println("|----------------------------------------------------------|");
 
@@ -528,13 +632,31 @@ void bacaSensor() {
   Serial.print(",\"mq137\":");
   Serial.print(nilaiMQ);
   Serial.print(",\"mq137_voltage\":");
-  Serial.print(teganganMQ, 3);
+  if (mqSiap) {
+    Serial.print(teganganMQ, 3);
+  } else {
+    Serial.print("null");
+  }
+  // Load cell yang timeout dilaporkan null, bukan 0 gram: 0 gram dibaca
+  // hilir sebagai bin kosong dan menghilangkan alert penuh.
   Serial.print(",\"weight_org\":");
-  Serial.print(berat_organik, 2);
+  if (scale2_ok) {
+    Serial.print(berat_organik, 2);
+  } else {
+    Serial.print("null");
+  }
   Serial.print(",\"weight_inorg\":");
-  Serial.print(berat_anorganik, 2);
+  if (scale1_ok) {
+    Serial.print(berat_anorganik, 2);
+  } else {
+    Serial.print("null");
+  }
   Serial.print(",\"total_weight\":");
-  Serial.print(totalBerat, 2);
+  if (scale1_ok && scale2_ok) {
+    Serial.print(totalBerat, 2);
+  } else {
+    Serial.print("null");
+  }
   Serial.print(",\"lc1_ready\":");
   Serial.print(scale1_ok ? "true" : "false");
   Serial.print(",\"lc2_ready\":");
@@ -560,11 +682,16 @@ void setup() {
   ESP32PWM::allocateTimer(3);
 
   myservo.setPeriodHertz(50);
-  myservo.attach(servoPin, 1000, 2000);
-  myservo.write(servoStop);
-
-  Serial.print("[OK] Servo siap di GPIO ");
-  Serial.println(servoPin);
+  int chServo = myservo.attach(servoPin, 1000, 2000);
+  if (chServo < 0) {
+    servoAttached = false;
+    Serial.println("[ERROR] Gagal attach servo! Cek pin GPIO13/wiring/PSU.");
+  } else {
+    servoAttached = true;
+    myservo.write(servoStop);
+    Serial.print("[OK] Servo siap di GPIO ");
+    Serial.println(servoPin);
+  }
 
   // MQ-137
   Serial.println();
