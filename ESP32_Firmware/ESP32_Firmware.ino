@@ -33,6 +33,12 @@ const int servoKiri       = 45;
 int durasiPutarMs         = 700;   // waktu tunggu servo mencapai posisi (ms)
 int jedaTahanDetik        = 1;     // detik flap ditahan di posisi sebelum kembali
 bool servoAttached        = false;
+// State machine gerak servo (non-blocking): loop() tetap bisa membaca
+// perintah serial (mis. STOP) dan telemetri saat flap bergerak.
+bool servoSibuk           = false;
+int servoFase             = 0;     // 0 idle, 1 ke posisi, 2 tahan, 3 kembali ke tengah
+unsigned long servoDeadline = 0;
+const char* servoDirectionAktif = nullptr;  // nullptr = jangan emit servo_done
 
 // =====================================================
 //                    SENSOR GAS MQ-137
@@ -224,7 +230,16 @@ void servoLepas() {
 }
 
 // arah = +1 untuk KANAN (135), -1 untuk KIRI (45).
+// Non-blocking: perintah ini hanya memulai state machine; servoUpdate()
+// di loop() yang menjalankan fase-fasenya. Perintah baru saat sibuk
+// ditolak (drop), bukan antre diam-diam untuk dieksekusi terlambat.
 void gerakServo(int arah, const char* label, const char* arahTeks, const char* direction) {
+  if (servoSibuk) {
+    Serial.print("[WARN] Servo masih bergerak, perintah ");
+    Serial.print(label);
+    Serial.println(" diabaikan.");
+    return;
+  }
   int posisiTujuan = (arah > 0) ? servoKanan : servoKiri;
 
   Serial.print("[SERVO] ");
@@ -237,30 +252,50 @@ void gerakServo(int arah, const char* label, const char* arahTeks, const char* d
   Serial.print(durasiPutarMs);
   Serial.println(" ms)");
 
-  // 1) Bergerak ke posisi tujuan dan menahannya
   if (!servoKePosisi(posisiTujuan)) {
     return;
   }
-  delay(durasiPutarMs);
+  servoSibuk = true;
+  servoFase = 1;
+  servoDirectionAktif = direction;
+  servoDeadline = millis() + (unsigned long)durasiPutarMs;
+}
 
-  // 2) Tahan agar sampah jatuh ke kompartemen yang benar
-  Serial.print("[SERVO] tahan ");
-  Serial.print(jedaTahanDetik);
-  Serial.println(" detik");
-  delay((unsigned long)jedaTahanDetik * 1000UL);
-
-  // 3) Kembali ke tengah lalu lepas (detach)
-  if (!servoKePosisi(servoStop)) {
+void servoUpdate() {
+  if (!servoSibuk) {
     return;
   }
-  delay(durasiPutarMs);
-  servoLepas();
-  Serial.println("[OK] Servo kembali ke tengah (90) dan dilepas");
+  if ((long)(millis() - servoDeadline) < 0) {
+    return;
+  }
 
-  // JSON untuk Raspberry Pi
-  Serial.print("{\"type\":\"servo_done\",\"direction\":\"");
-  Serial.print(direction);
-  Serial.println("\"}");
+  if (servoFase == 1) {
+    // Sampai di posisi tujuan: tahan agar sampah jatuh ke kompartemen benar.
+    Serial.print("[SERVO] tahan ");
+    Serial.print(jedaTahanDetik);
+    Serial.println(" detik");
+    servoFase = 2;
+    servoDeadline = millis() + (unsigned long)jedaTahanDetik * 1000UL;
+  } else if (servoFase == 2) {
+    if (!servoKePosisi(servoStop)) {
+      servoSibuk = false;
+      servoFase = 0;
+      return;
+    }
+    servoFase = 3;
+    servoDeadline = millis() + (unsigned long)durasiPutarMs;
+  } else if (servoFase == 3) {
+    servoLepas();
+    servoSibuk = false;
+    servoFase = 0;
+    Serial.println("[OK] Servo kembali ke tengah (90) dan dilepas");
+    if (servoDirectionAktif) {
+      Serial.print("{\"type\":\"servo_done\",\"direction\":\"");
+      Serial.print(servoDirectionAktif);
+      Serial.println("\"}");
+      servoDirectionAktif = nullptr;
+    }
+  }
 }
 
 void gerakOrganik()   { gerakServo(+1, "ORGANIK", "KANAN", "organic"); }
@@ -269,9 +304,25 @@ void gerakKiri()      { gerakServo(-1, "TEST", "KIRI", "left"); }
 void gerakKanan()     { gerakServo(+1, "TEST", "KANAN", "right"); }
 
 void servoBerhenti() {
+  if (servoSibuk) {
+    // STOP di tengah gerakan: langsung menuju tengah mulai sekarang,
+    // dan tidak mengemit servo_done untuk gerakan yang dibatalkan.
+    servoDirectionAktif = nullptr;
+    if (!servoKePosisi(servoStop)) {
+      servoSibuk = false;
+      servoFase = 0;
+      return;
+    }
+    servoFase = 3;
+    servoDeadline = millis() + (unsigned long)durasiPutarMs;
+    Serial.println("[SERVO] berhenti, kembali ke tengah");
+    return;
+  }
   if (servoKePosisi(servoStop)) {
-    delay(400);
-    servoLepas();
+    servoSibuk = true;
+    servoFase = 3;
+    servoDirectionAktif = nullptr;
+    servoDeadline = millis() + 400;
   }
   Serial.println("[OK] Servo berhenti (90)");
 }
@@ -478,6 +529,8 @@ void prosesPerintah(String perintah) {
     long v;
     if (!parseArgInt(perintah, v)) {
       Serial.println("[ERROR] ANGLE butuh angka 0-180 yang valid, contoh: ANGLE 135");
+    } else if (servoSibuk) {
+      Serial.println("[ERROR] Servo sedang bergerak; kirim STOP dulu sebelum ANGLE.");
     } else {
       int n = (int)constrain(v, 0, 180);
       if (servoKePosisi(n)) {
@@ -723,6 +776,7 @@ void setup() {
 // =====================================================
 void loop() {
   bacaSerial();
+  servoUpdate();
 
   unsigned long waktuSekarang = millis();
   if (waktuSekarang - waktuLalu >= intervalBaca) {
