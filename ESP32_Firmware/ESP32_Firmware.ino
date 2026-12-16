@@ -20,23 +20,26 @@ Servo myservo;
 // GPIO13: pin tempat kabel sinyal servo terpasang di board.
 const int servoPin = 13;
 
-// Servo MG996R adalah POSITIONAL (bukan continuous rotation):
-// write(sudut) bergerak ke sudut itu dan menahannya.
-//   90        = tengah (flap datar)
-//   135 (KANAN / organik)  = +45 derajat dari tengah
-//   45  (KIRI / anorganik) = -45 derajat dari tengah
-// Nilai 120/60 pada versi lama adalah kecepatan continuous — jangan
-// dipakai untuk MG996R, flap hanya akan bergeser 30 derajat.
+// Servo MG996R 360 (continuous rotation):
+//   90  = berhenti
+//   >90 = putar kanan (organik), di sini 120
+//   <90 = putar kiri  (anorganik), di sini 60
+// Satu perintah = satu siklus: putar ke arah perintah selama durasiPutarMs,
+// stop & tahan jedaTahanDetik, lalu putar balik ke arah sebaliknya selama
+// durasiPutarMs supaya flap kembali ke posisi semula.
+// Nilai 120/60 + putar-balik ini yang terbukti benar di unit (commit
+// 63a6fff). Jangan diganti ke 135/45 (posisional) tanpa bench ulang.
 const int servoStop       = 90;
-const int servoKanan      = 135;
-const int servoKiri       = 45;
-int durasiPutarMs         = 700;   // waktu tunggu servo mencapai posisi (ms)
-int jedaTahanDetik        = 1;     // detik flap ditahan di posisi sebelum kembali
+const int servoKanan      = 120;
+const int servoKiri       = 60;
+int durasiPutarMs         = 700;   // lama putar satu arah (ms)
+int jedaTahanDetik        = 1;     // detik berhenti sebelum putar balik
 bool servoAttached        = false;
 // State machine gerak servo (non-blocking): loop() tetap bisa membaca
 // perintah serial (mis. STOP) dan telemetri saat flap bergerak.
 bool servoSibuk           = false;
-int servoFase             = 0;     // 0 idle, 1 ke posisi, 2 tahan, 3 kembali ke tengah
+int servoFase             = 0;     // 0 idle, 1 putar, 2 tahan, 3 putar balik
+int servoArahAktif        = 0;     // +1 kanan, -1 kiri (arah putar balik)
 unsigned long servoDeadline = 0;
 const char* servoDirectionAktif = nullptr;  // nullptr = jangan emit servo_done
 
@@ -108,7 +111,7 @@ void printHeader() {
   Serial.println("Baudrate   : 115200");
   Serial.print("Servo Pin  : GPIO ");
   Serial.print(servoPin);
-  Serial.println(" (MG996R positional)");
+  Serial.println(" (MG996R 360)");
   Serial.println("MQ-137 Pin : GPIO 34");
   Serial.println("LC1        : DOUT GPIO 25 | CLK GPIO 32 (ANORGANIK)");
   Serial.println("LC2        : DOUT GPIO 26 | CLK GPIO 33 (ORGANIK)");
@@ -128,8 +131,8 @@ void printCommandList() {
   Serial.println("KIRI / LEFT                     -> Test servo kiri");
   Serial.println("KANAN / RIGHT                   -> Test servo kanan");
   Serial.println("TENGAH / CENTER / RESET         -> Servo berhenti (90)");
-  Serial.println("PUTAR <ms>                      -> Waktu tunggu servo mencapai posisi");
-  Serial.println("JEDA <detik>                    -> Lama flap ditahan sebelum kembali ke tengah");
+  Serial.println("PUTAR <ms>                      -> Lama putar satu arah");
+  Serial.println("JEDA <detik>                    -> Lama berhenti sebelum putar balik");
   Serial.println("ANGLE <0-180>                   -> Tulis nilai servo langsung");
   Serial.println("TARE                            -> Tare semua load cell");
   Serial.println("TARE1                           -> Tare LC1 (ANORGANIK)");
@@ -154,7 +157,7 @@ void printSystemStatus() {
   Serial.print("| Servo Pin             : GPIO ");
   Serial.println(servoPin);
 
-  Serial.print("| Waktu tunggu servo    : ");
+  Serial.print("| Lama putar per arah   : ");
   Serial.print(durasiPutarMs);
   Serial.println(" ms");
 
@@ -205,9 +208,9 @@ void printSystemStatus() {
 // =====================================================
 //                    FUNGSI SERVO
 // =====================================================
-// MG996R positional: write(sudut) bergerak ke posisi lalu menahannya.
-// Satu perintah sort: ke posisi tujuan -> tahan jedaTahanDetik (sampah
-// jatuh) -> kembali ke tengah 90 -> detach (hemat daya, tidak berdengung).
+// MG996R 360: write(90) berhenti, write(>90) putar kanan, write(<90) putar kiri.
+// Servo tetap ter-attach di 90 setelah siklus supaya poros tidak bebas
+// berputar (posisi flap tetap terjaga).
 bool servoKePosisi(int sudut) {
   if (!servoAttached) {
     int ch = myservo.attach(servoPin, 1000, 2000);
@@ -222,14 +225,7 @@ bool servoKePosisi(int sudut) {
   return true;
 }
 
-void servoLepas() {
-  if (servoAttached) {
-    myservo.detach();
-    servoAttached = false;
-  }
-}
-
-// arah = +1 untuk KANAN (135), -1 untuk KIRI (45).
+// arah = +1 untuk KANAN (120), -1 untuk KIRI (60).
 // Non-blocking: perintah ini hanya memulai state machine; servoUpdate()
 // di loop() yang menjalankan fase-fasenya. Perintah baru saat sibuk
 // ditolak (drop), bukan antre diam-diam untuk dieksekusi terlambat.
@@ -240,23 +236,22 @@ void gerakServo(int arah, const char* label, const char* arahTeks, const char* d
     Serial.println(" diabaikan.");
     return;
   }
-  int posisiTujuan = (arah > 0) ? servoKanan : servoKiri;
+  int kecepatanAwal = (arah > 0) ? servoKanan : servoKiri;
 
   Serial.print("[SERVO] ");
   Serial.print(label);
-  Serial.print(" - posisi ");
+  Serial.print(" - putar ");
   Serial.print(arahTeks);
-  Serial.print(" (");
-  Serial.print(posisiTujuan);
-  Serial.print(" derajat, tunggu ");
+  Serial.print(" ");
   Serial.print(durasiPutarMs);
-  Serial.println(" ms)");
+  Serial.println(" ms");
 
-  if (!servoKePosisi(posisiTujuan)) {
+  if (!servoKePosisi(kecepatanAwal)) {
     return;
   }
   servoSibuk = true;
   servoFase = 1;
+  servoArahAktif = arah;
   servoDirectionAktif = direction;
   servoDeadline = millis() + (unsigned long)durasiPutarMs;
 }
@@ -270,25 +265,37 @@ void servoUpdate() {
   }
 
   if (servoFase == 1) {
-    // Sampai di posisi tujuan: tahan agar sampah jatuh ke kompartemen benar.
-    Serial.print("[SERVO] tahan ");
-    Serial.print(jedaTahanDetik);
-    Serial.println(" detik");
-    servoFase = 2;
-    servoDeadline = millis() + (unsigned long)jedaTahanDetik * 1000UL;
-  } else if (servoFase == 2) {
+    // Selesai putar ke arah perintah: stop dulu, tahan agar sampah jatuh.
     if (!servoKePosisi(servoStop)) {
       servoSibuk = false;
       servoFase = 0;
       return;
     }
+    Serial.print("[SERVO] stop, tahan ");
+    Serial.print(jedaTahanDetik);
+    Serial.println(" detik");
+    servoFase = 2;
+    servoDeadline = millis() + (unsigned long)jedaTahanDetik * 1000UL;
+  } else if (servoFase == 2) {
+    // Putar balik ke arah sebaliknya supaya flap kembali ke posisi semula.
+    int kecepatanBalik = (servoArahAktif > 0) ? servoKiri : servoKanan;
+    if (!servoKePosisi(kecepatanBalik)) {
+      servoSibuk = false;
+      servoFase = 0;
+      return;
+    }
+    Serial.print("[SERVO] putar balik ke ");
+    Serial.print((servoArahAktif > 0) ? "KIRI" : "KANAN");
+    Serial.print(" ");
+    Serial.print(durasiPutarMs);
+    Serial.println(" ms");
     servoFase = 3;
     servoDeadline = millis() + (unsigned long)durasiPutarMs;
   } else if (servoFase == 3) {
-    servoLepas();
+    servoKePosisi(servoStop);
     servoSibuk = false;
     servoFase = 0;
-    Serial.println("[OK] Servo kembali ke tengah (90) dan dilepas");
+    Serial.println("[OK] Servo berhenti");
     if (servoDirectionAktif) {
       Serial.print("{\"type\":\"servo_done\",\"direction\":\"");
       Serial.print(servoDirectionAktif);
@@ -304,27 +311,14 @@ void gerakKiri()      { gerakServo(-1, "TEST", "KIRI", "left"); }
 void gerakKanan()     { gerakServo(+1, "TEST", "KANAN", "right"); }
 
 void servoBerhenti() {
-  if (servoSibuk) {
-    // STOP di tengah gerakan: langsung menuju tengah mulai sekarang,
-    // dan tidak mengemit servo_done untuk gerakan yang dibatalkan.
-    servoDirectionAktif = nullptr;
-    if (!servoKePosisi(servoStop)) {
-      servoSibuk = false;
-      servoFase = 0;
-      return;
-    }
-    servoFase = 3;
-    servoDeadline = millis() + (unsigned long)durasiPutarMs;
-    Serial.println("[SERVO] berhenti, kembali ke tengah");
-    return;
-  }
+  // STOP langsung menghentikan putaran dan membatalkan siklus; tidak ada
+  // putar balik otomatis, jadi flap berhenti di posisi saat ini.
+  servoDirectionAktif = nullptr;
+  servoSibuk = false;
+  servoFase = 0;
   if (servoKePosisi(servoStop)) {
-    servoSibuk = true;
-    servoFase = 3;
-    servoDirectionAktif = nullptr;
-    servoDeadline = millis() + 400;
+    Serial.println("[OK] Servo berhenti (90)");
   }
-  Serial.println("[OK] Servo berhenti (90)");
 }
 
 // =====================================================
@@ -528,15 +522,15 @@ void prosesPerintah(String perintah) {
   } else if (perintah.startsWith("ANGLE ")) {
     long v;
     if (!parseArgInt(perintah, v)) {
-      Serial.println("[ERROR] ANGLE butuh angka 0-180 yang valid, contoh: ANGLE 135");
+      Serial.println("[ERROR] ANGLE butuh angka 0-180 yang valid, contoh: ANGLE 120");
     } else if (servoSibuk) {
       Serial.println("[ERROR] Servo sedang bergerak; kirim STOP dulu sebelum ANGLE.");
     } else {
       int n = (int)constrain(v, 0, 180);
       if (servoKePosisi(n)) {
-        Serial.print("[OK] Servo ke posisi ");
+        Serial.print("[OK] Servo ditulis ");
         Serial.print(n);
-        Serial.println(" derajat (90 tengah, >90 sisi kanan, <90 sisi kiri; posisi ditahan sampai TENGAH)");
+        Serial.println(" (90 stop, >90 putar kanan, <90 putar kiri; kirim TENGAH untuk berhenti)");
       }
     }
 
