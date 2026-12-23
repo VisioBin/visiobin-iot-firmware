@@ -128,8 +128,8 @@ void printCommandList() {
   Serial.println("------------------------------------------------------------");
   Serial.println("CLASSIFY:ORGANIK / ORGANIC      -> Servo kanan");
   Serial.println("CLASSIFY:ANORGANIK / INORGANIC  -> Servo kiri");
-  Serial.println("KIRI / LEFT                     -> Test servo kiri");
-  Serial.println("KANAN / RIGHT                   -> Test servo kanan");
+  Serial.println("ORGANIK                        -> Servo ke arah organik (kanan)");
+  Serial.println("ANORGANIK                      -> Servo ke arah anorganik (kiri)");
   Serial.println("TENGAH / CENTER / RESET         -> Servo berhenti (90)");
   Serial.println("PUTAR <ms>                      -> Lama putar satu arah");
   Serial.println("JEDA <detik>                    -> Lama berhenti sebelum putar balik");
@@ -307,8 +307,6 @@ void servoUpdate() {
 
 void gerakOrganik()   { gerakServo(+1, "ORGANIK", "KANAN", "organic"); }
 void gerakAnorganik() { gerakServo(-1, "ANORGANIK", "KIRI", "inorganic"); }
-void gerakKiri()      { gerakServo(-1, "TEST", "KIRI", "left"); }
-void gerakKanan()     { gerakServo(+1, "TEST", "KANAN", "right"); }
 
 void servoBerhenti() {
   // STOP langsung menghentikan putaran dan membatalkan siklus; tidak ada
@@ -491,11 +489,11 @@ void prosesPerintah(String perintah) {
   } else if (perintah == "CLASSIFY:ANORGANIK" || perintah == "CLASSIFY:INORGANIC") {
     gerakAnorganik();
 
-  } else if (perintah == "KIRI" || perintah == "LEFT") {
-    gerakKiri();
+  } else if (perintah == "ORGANIK") {
+    gerakOrganik();
 
-  } else if (perintah == "KANAN" || perintah == "RIGHT") {
-    gerakKanan();
+  } else if (perintah == "ANORGANIK") {
+    gerakAnorganik();
 
   } else if (perintah.startsWith("PUTAR ")) {
     long v;
